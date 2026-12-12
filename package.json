@@ -1,0 +1,13 @@
+{
+  "name": "owo-watch",
+  "version": "1.0.0",
+  "main": "owoWatch.js",
+  "scripts": {
+    "start": "node owoWatch.js"
+  },
+  "license": "ISC",
+  "type": "commonjs",
+  "dependencies": {
+    "discord.js": "^14.28.1"
+  }
+}
