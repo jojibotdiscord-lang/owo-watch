@@ -2,14 +2,15 @@
 // DMs you once when OwO has restarted in a server this bot shares with it. A restart shows in one of two ways:
 //   slow: OwO goes offline and comes back (going offline on its own sends nothing)
 //   fast: OwO is never shown offline, it only loses its status text for a moment
-// It also DMs you once when the watcher itself starts, so you know its DMs reach you.
+// It also DMs you once when the watcher itself starts, so you know its DMs reach you. To test that at any time, mention it
+// in one of its servers ("@Watcher test"): it DMs you and says in that channel whether Discord let the DM through.
 //
 // Setup:
 //   1. npm init -y && npm install discord.js
 //   2. Developer Portal → your watcher app → Bot → turn on "Presence Intent" and "Server Members Intent"
 //   3. Set WATCH_TOKEN to the watcher bot's token, then: node owoWatch.js
 
-const { Client, GatewayIntentBits, Events } = require('discord.js');
+const { Client, GatewayIntentBits, Partials, Events } = require('discord.js');
 
 const OWO_ID = '408785106942164992';         // OwO's user ID — confirm via right-click → Copy User ID
 const ALERT_USER_ID = '98905635747282944';   // who gets the DM: Kevin's main account (must share a server with this bot)
@@ -20,7 +21,10 @@ const client = new Client({
     GatewayIntentBits.Guilds,
     GatewayIntentBits.GuildMembers,
     GatewayIntentBits.GuildPresences,
+    GatewayIntentBits.GuildMessages,   // for the test message only
+    GatewayIntentBits.DirectMessages,
   ],
+  partials: [Partials.Channel],        // without it, a DM from you would go unheard
 });
 
 const downSince = new Map(); // guildId -> when OwO went offline there (ms)
@@ -37,6 +41,7 @@ function duration(ms) {
   return m ? `${m}m ${s % 60}s` : `${s}s`;
 }
 
+// Resolves to the error when Discord refuses the DM, or undefined when it went through.
 async function sendDM(text) {
   try {
     const user = await client.users.fetch(ALERT_USER_ID);
@@ -44,8 +49,12 @@ async function sendDM(text) {
     log(`DM sent: ${text.replace('\n', ' / ')}`);
   } catch (err) {
     console.error('[owoWatch] Could not send alert:', err);
+    return err;
   }
 }
+
+const serversWithOwO = () => client.guilds.cache.filter((g) => g.members.cache.has(OWO_ID)).size;
+const sendHello = () => sendDM(`OwO Watch is running. It sees OwO in ${serversWithOwO()} server(s).`);
 
 function sendRestarts() {
   const batch = [...restarts.values()];
@@ -99,6 +108,19 @@ client.on(Events.PresenceUpdate, (oldP, newP) => {
   restarted(newP.guild, down);
 });
 
+// The test: you mention the watcher in a server, or DM it. Nobody else is answered.
+client.on(Events.MessageCreate, async (message) => {
+  if (message.author.id !== ALERT_USER_ID) return;
+  if (message.guildId && !message.mentions.users.has(client.user.id)) return;
+  const err = await sendHello();
+  if (!message.guildId) return; // you DMed it, so its DM is the answer
+  const blocked = err?.code === 50278 || err?.code === 50007; // your settings refuse DMs from every server it shares with you
+  const answer = !err ? 'I sent you a DM.'
+    : blocked ? "Discord won't let me DM you. Turn on **Direct messages** for one of these servers: Settings → Content & Social → Social permissions → pick the server."
+      : `My DM to you failed: ${err.message}`;
+  await message.channel.send(answer).catch((e) => console.error('[owoWatch] Could not answer in the server:', e));
+});
+
 // For the log only: when OwO last set its status text in each server. Going by its public code, it does that every 5 minutes
 // from the moment it starts, so a server whose place in those 5 minutes jumps had a restart, even if no DM came.
 function logTimes() {
@@ -110,12 +132,11 @@ function logTimes() {
 }
 
 client.once(Events.ClientReady, (c) => {
-  const shared = c.guilds.cache.filter((g) => g.members.cache.has(OWO_ID)).size;
-  log(`${c.user.tag} watching OwO in ${shared} shared server(s)`);
+  log(`${c.user.tag} watching OwO in ${serversWithOwO()} shared server(s)`);
   if (!c.guilds.cache.some((g) => g.members.cache.has(ALERT_USER_ID))) {
     console.warn(`[owoWatch] WARNING: ${ALERT_USER_ID} is in none of these servers, so Discord will refuse the DMs`);
   }
-  sendDM(`OwO Watch is running. It sees OwO in ${shared} server(s).`);
+  sendHello();
   logTimes();
   setInterval(logTimes, 60 * 60 * 1000);
 });
