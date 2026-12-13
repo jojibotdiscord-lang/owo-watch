@@ -1,7 +1,8 @@
 // owoWatch.js — standalone watcher bot.
-// DMs you once when OwO has restarted in a server this bot shares with it. A restart shows in one of two ways:
+// DMs you once when OwO has restarted in a server this bot shares with it. A restart shows in one of three ways:
 //   slow: OwO goes offline and comes back (going offline on its own sends nothing)
 //   fast: OwO is never shown offline, it only loses its status text for a moment
+//   hidden: nothing at all shows, but OwO's 5-minute status schedule moves
 // It also DMs you once when the watcher itself starts, so you know its DMs reach you. To test that at any time, mention it
 // in one of its servers ("@Watcher test"): it DMs you and says in that channel whether Discord let the DM through.
 //
@@ -15,6 +16,8 @@ const { Client, GatewayIntentBits, Partials, Events } = require('discord.js');
 const OWO_ID = '408785106942164992';         // OwO's user ID — confirm via right-click → Copy User ID
 const ALERT_USER_ID = '98905635747282944';   // who gets the DM: Kevin's main account (must share a server with this bot)
 const DEBOUNCE_MS = 15_000;                  // a restart that hits many servers = one DM
+const BEAT_MS = 5 * 60_000;                  // OwO sets its status text when it starts, then every 5 minutes
+const SLACK_MS = 10_000;                     // how far off that schedule it may be without a restart (the most seen is 1.5 s)
 
 const client = new Client({
   intents: [
@@ -28,7 +31,8 @@ const client = new Client({
 });
 
 const downSince = new Map(); // guildId -> when OwO went offline there (ms)
-let restarts = new Map();    // guildId -> { name, down, up }: OwO is back, waiting for the next DM (no `down` = a fast restart)
+let restarts = new Map();    // guildId -> { name, down, up, hidden }: OwO is back, waiting for the next DM (`down` only when it was shown offline)
+const beats = new Map();     // guildId -> { at, odd }: when OwO last set its status text on schedule, and the first time it was off it
 let timer = null;
 
 const log = (text) => console.log(`[owoWatch] ${text}`);
@@ -67,12 +71,14 @@ function sendRestarts() {
   const slow = batch.filter((r) => r.down !== undefined);
   const down = Math.min(...slow.map((r) => r.down));
   const up = Math.max(...(slow.length ? slow : batch).map((r) => r.up));
-  const when = slow.length ? `Went down ${at(down)}, back up after ~${duration(up - down)}` : `Back up since ${at(up)}`;
+  const when = slow.length ? `Went down ${at(down)}, back up after ~${duration(up - down)}`
+    : `Back up since ${at(up)}${batch.every((r) => r.hidden) ? ' (spotted from its schedule)' : ''}`;
   sendDM(`🔄 OwO restarted in ${batch.length} server(s): ${names}${more}\n${when}`);
 }
 
-function restarted({ id, name }, down) {
-  restarts.set(id, { name, down: restarts.get(id)?.down ?? down, up: Date.now() });
+function restarted({ id, name }, { down, up = Date.now(), hidden = false } = {}) {
+  restarts.set(id, { name, down: restarts.get(id)?.down ?? down, up, hidden });
+  beats.delete(id); // its new copy starts a new schedule
   timer ??= setTimeout(sendRestarts, DEBOUNCE_MS);
 }
 
@@ -105,7 +111,7 @@ client.on(Events.PresenceUpdate, (oldP, newP) => {
 
   if (down === undefined) return; // OwO was already down when the watcher started
   log(`${name}: OwO is back online after ~${duration(Date.now() - down)}`);
-  restarted(newP.guild, down);
+  restarted(newP.guild, { down });
 });
 
 // The test: you mention the watcher in a server, or DM it. Nobody else is answered.
@@ -121,13 +127,42 @@ client.on(Events.MessageCreate, async (message) => {
   await message.channel.send(answer).catch((e) => console.error('[owoWatch] Could not answer in the server:', e));
 });
 
-// For the log only: when OwO last set its status text in each server. Going by its public code, it does that every 5 minutes
-// from the moment it starts, so a server whose place in those 5 minutes jumps had a restart, even if no DM came.
+// A hidden restart. OwO's 5-minute schedule counts from the moment it starts (so says its public code, and it keeps to it
+// within a second or two), so a restart moves it. One refresh off the schedule can be a hiccup or a reconnect. When the next
+// one keeps to the new schedule instead of the old, OwO restarted at the first.
+const statusSetAt = (guild) => guild.presences.cache.get(OWO_ID)?.activities[0]?.createdTimestamp;
+const clock = (ms) => new Date(ms).toISOString().slice(11, 21);
+const onSchedule = (a, b) => {
+  const rest = Math.abs(b - a) % BEAT_MS;
+  return Math.min(rest, BEAT_MS - rest) <= SLACK_MS;
+};
+
+function checkSchedules() {
+  for (const guild of client.guilds.cache.values()) {
+    const at = statusSetAt(guild);
+    if (!at) continue; // offline, or without its text: the other two signs see that
+    const beat = beats.get(guild.id);
+    if (!beat) {
+      beats.set(guild.id, { at });
+    } else if (at === (beat.odd ?? beat.at)) {
+      continue; // nothing new since the last look
+    } else if (onSchedule(beat.at, at)) {
+      if (beat.odd) log(`${guild.name}: OwO is back on its old schedule, so no restart`);
+      beats.set(guild.id, { at });
+    } else if (beat.odd && onSchedule(beat.odd, at)) {
+      log(`${guild.name}: OwO restarted at ${clock(beat.odd)} UTC (its 5-minute schedule moved)`);
+      restarted(guild, { up: beat.odd, hidden: true });
+      beats.set(guild.id, { at });
+    } else {
+      log(`${guild.name}: OwO set its status off schedule (${clock(beat.at)}, then ${clock(at)} UTC). The next one tells if it restarted`);
+      beats.set(guild.id, { at: beat.at, odd: at });
+    }
+  }
+}
+
+// For the log only, once an hour: where each server is on that schedule.
 function logTimes() {
-  const times = client.guilds.cache.map((g) => {
-    const at = g.presences.cache.get(OWO_ID)?.activities[0]?.createdTimestamp;
-    return `${g.name} ${at ? new Date(at).toISOString().slice(11, 21) : 'none'}`;
-  });
+  const times = client.guilds.cache.map((g) => `${g.name} ${statusSetAt(g) ? clock(statusSetAt(g)) : 'none'}`);
   log(`OwO last set its status at (UTC): ${times.join(', ')}`);
 }
 
@@ -138,7 +173,9 @@ client.once(Events.ClientReady, (c) => {
   }
   sendHello();
   logTimes();
-  setInterval(logTimes, 60 * 60 * 1000);
+  setInterval(logTimes, 60 * 60_000);
+  checkSchedules();
+  setInterval(checkSchedules, 30_000);
 });
 
 client.login(process.env.WATCH_TOKEN);
