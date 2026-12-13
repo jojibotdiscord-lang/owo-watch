@@ -1,6 +1,8 @@
 // owoWatch.js — standalone watcher bot.
-// DMs you once when OwO has restarted: it went offline and came back in a server this bot shares with it.
-// Going offline on its own sends nothing.
+// DMs you once when OwO has restarted in a server this bot shares with it. A restart shows in one of two ways:
+//   slow: OwO goes offline and comes back (going offline on its own sends nothing)
+//   fast: OwO is never shown offline, it only loses its status text for a moment
+// It also DMs you once when the watcher itself starts, so you know its DMs reach you.
 //
 // Setup:
 //   1. npm init -y && npm install discord.js
@@ -22,8 +24,10 @@ const client = new Client({
 });
 
 const downSince = new Map(); // guildId -> when OwO went offline there (ms)
-let restarts = new Map();    // guildId -> { name, down, up }: OwO is back, waiting for the next DM
+let restarts = new Map();    // guildId -> { name, down, up }: OwO is back, waiting for the next DM (no `down` = a fast restart)
 let timer = null;
+
+const log = (text) => console.log(`[owoWatch] ${text}`);
 
 function duration(ms) {
   const s = Math.max(1, Math.round(ms / 1000));
@@ -33,24 +37,34 @@ function duration(ms) {
   return m ? `${m}m ${s % 60}s` : `${s}s`;
 }
 
-async function sendRestarts() {
-  const batch = [...restarts.values()];
-  restarts = new Map();
-  timer = null;
-  // From the first server to drop to the last one back.
-  const down = Math.min(...batch.map((r) => r.down));
-  const up = Math.max(...batch.map((r) => r.up));
-  const names = batch.slice(0, 10).map((r) => r.name).join(', ');
-  const more = batch.length > 10 ? ` and ${batch.length - 10} more` : '';
+async function sendDM(text) {
   try {
     const user = await client.users.fetch(ALERT_USER_ID);
-    await user.send(
-      `🔄 OwO restarted in ${batch.length} server(s): ${names}${more}\n` +
-      `Went down <t:${Math.floor(down / 1000)}:T>, back up after ~${duration(up - down)}`,
-    );
+    await user.send(text);
+    log(`DM sent: ${text.replace('\n', ' / ')}`);
   } catch (err) {
     console.error('[owoWatch] Could not send alert:', err);
   }
+}
+
+function sendRestarts() {
+  const batch = [...restarts.values()];
+  restarts = new Map();
+  timer = null;
+  const names = batch.slice(0, 10).map((r) => r.name).join(', ');
+  const more = batch.length > 10 ? ` and ${batch.length - 10} more` : '';
+  const at = (ms) => `<t:${Math.floor(ms / 1000)}:T>`;
+  // From the first server to drop to the last one back, for the ones that were shown offline.
+  const slow = batch.filter((r) => r.down !== undefined);
+  const down = Math.min(...slow.map((r) => r.down));
+  const up = Math.max(...(slow.length ? slow : batch).map((r) => r.up));
+  const when = slow.length ? `Went down ${at(down)}, back up after ~${duration(up - down)}` : `Back up since ${at(up)}`;
+  sendDM(`🔄 OwO restarted in ${batch.length} server(s): ${names}${more}\n${when}`);
+}
+
+function restarted({ id, name }, down) {
+  restarts.set(id, { name, down: restarts.get(id)?.down ?? down, up: Date.now() });
+  timer ??= setTimeout(sendRestarts, DEBOUNCE_MS);
 }
 
 client.on(Events.PresenceUpdate, (oldP, newP) => {
@@ -60,24 +74,50 @@ client.on(Events.PresenceUpdate, (oldP, newP) => {
 
   if (newP.status === 'offline') {
     if (!wasOffline || !downSince.has(id)) downSince.set(id, Date.now()); // a repeat keeps the first time
+    log(`${name}: OwO went offline`);
     return;
   }
 
   const down = downSince.get(id);
   downSince.delete(id);
-  if (down === undefined) return;   // an ordinary status change, or OwO was already down when the watcher started
-  if (oldP && !wasOffline) return;  // it came back while the watcher was reconnecting, so the time would be wrong
 
-  restarts.set(id, { name, down: Math.min(down, restarts.get(id)?.down ?? down), up: Date.now() });
-  timer ??= setTimeout(sendRestarts, DEBOUNCE_MS);
+  // A fast restart. Discord keeps showing a bot online for a while after its program dies, so when OwO's new copy connects
+  // in that time it is never offline. But a new copy has no status text ("with N servers") until it has finished loading.
+  if (oldP && !wasOffline) {
+    const had = oldP.activities.length > 0, has = newP.activities.length > 0;
+    if (had && !has) {
+      log(`${name}: OwO restarted without going offline (its status text is gone)`);
+      restarted(newP.guild);
+    } else if (!had && has) {
+      log(`${name}: OwO's status text is back`);
+    }
+    return; // with a `down`, it came back while the watcher was reconnecting, so the time would be wrong
+  }
+
+  if (down === undefined) return; // OwO was already down when the watcher started
+  log(`${name}: OwO is back online after ~${duration(Date.now() - down)}`);
+  restarted(newP.guild, down);
 });
+
+// For the log only: when OwO last set its status text in each server. Going by its public code, it does that every 5 minutes
+// from the moment it starts, so a server whose place in those 5 minutes jumps had a restart, even if no DM came.
+function logTimes() {
+  const times = client.guilds.cache.map((g) => {
+    const at = g.presences.cache.get(OWO_ID)?.activities[0]?.createdTimestamp;
+    return `${g.name} ${at ? new Date(at).toISOString().slice(11, 21) : 'none'}`;
+  });
+  log(`OwO last set its status at (UTC): ${times.join(', ')}`);
+}
 
 client.once(Events.ClientReady, (c) => {
   const shared = c.guilds.cache.filter((g) => g.members.cache.has(OWO_ID)).size;
-  console.log(`[owoWatch] ${c.user.tag} watching OwO in ${shared} shared server(s)`);
+  log(`${c.user.tag} watching OwO in ${shared} shared server(s)`);
   if (!c.guilds.cache.some((g) => g.members.cache.has(ALERT_USER_ID))) {
     console.warn(`[owoWatch] WARNING: ${ALERT_USER_ID} is in none of these servers, so Discord will refuse the DMs`);
   }
+  sendDM(`OwO Watch is running. It sees OwO in ${shared} server(s).`);
+  logTimes();
+  setInterval(logTimes, 60 * 60 * 1000);
 });
 
 client.login(process.env.WATCH_TOKEN);
