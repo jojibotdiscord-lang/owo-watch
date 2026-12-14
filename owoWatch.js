@@ -5,6 +5,7 @@
 //   hidden: nothing at all shows, but OwO's 5-minute status schedule moves
 // It also DMs you once when the watcher itself starts, so you know its DMs reach you. To test that at any time, mention it
 // in one of its servers ("@Watcher test"): it DMs you and says in that channel whether Discord let the DM through.
+// "@Watcher dt" lists the restarts it saw in the past 6 hours, as far back as OwO's own "owo dt" looks.
 //
 // Setup:
 //   1. npm init -y && npm install discord.js
@@ -24,7 +25,7 @@ const client = new Client({
     GatewayIntentBits.Guilds,
     GatewayIntentBits.GuildMembers,
     GatewayIntentBits.GuildPresences,
-    GatewayIntentBits.GuildMessages,   // for the test message only
+    GatewayIntentBits.GuildMessages,   // for your messages to it only
     GatewayIntentBits.DirectMessages,
   ],
   partials: [Partials.Channel],        // without it, a DM from you would go unheard
@@ -68,11 +69,15 @@ function serverLink([id, { name }]) {
 }
 
 function sendRestarts() {
-  const links = [...restarts].slice(0, 10).map(serverLink).join(', ');
+  const links = [];
+  for (const r of restarts) { // as many as fit in one message
+    if ([...links, serverLink(r)].join(', ').length > 1800) break;
+    links.push(serverLink(r));
+  }
   const batch = [...restarts.values()];
   restarts = new Map();
   timer = null;
-  const more = batch.length > 10 ? ` and ${batch.length - 10} more` : '';
+  const more = batch.length > links.length ? ` and ${batch.length - links.length} more` : '';
   const at = (ms) => `<t:${Math.floor(ms / 1000)}:T>`;
   // From the first server to drop to the last one back, for the ones that were shown offline.
   const slow = batch.filter((r) => r.down !== undefined);
@@ -80,7 +85,28 @@ function sendRestarts() {
   const up = Math.max(...(slow.length ? slow : batch).map((r) => r.up));
   const when = slow.length ? `Went down ${at(down)}, back up after ~${duration(up - down)}`
     : `Back up since ${at(up)}${batch.every((r) => r.hidden) ? ' (spotted from its schedule)' : ''}`;
-  sendDM(`🔄 OwO restarted in ${batch.length} server(s): ${links}${more}\n${when}`);
+  sendDM(`🔄 OwO restarted in ${batch.length} server(s): ${links.join(', ')}${more}\n${when}`);
+}
+
+// "@Watcher dt": the restarts of the past 6 hours, newest first. They're read back from the DMs above, so they outlast the
+// watcher's own restarts. A DM gives its servers, and when they were back: its own time, less the wait before sending,
+// unless it says so itself.
+const RESTART_DM = /^🔄 OwO restarted in \d+ server\(s\): (.+)\n(?:Back up since <t:(\d+))?/;
+async function sendRecent(channel) {
+  const dm = await client.users.createDM(ALERT_USER_ID);
+  const since = Date.now() / 1000 - 6 * 60 * 60;
+  const lines = [];
+  for (const m of (await dm.messages.fetch({ limit: 100 })).values()) {
+    const [, servers, backUp] = (m.author.id === client.user.id && RESTART_DM.exec(m.content)) || [];
+    const up = backUp ?? Math.floor((m.createdTimestamp - DEBOUNCE_MS) / 1000);
+    if (servers && up >= since) lines.push(`- ${servers}: <t:${up}:R> (<t:${up}:t>)`);
+  }
+  let text = lines.length ? 'OwO restarts I saw in the past 6 hours:' : "I haven't seen OwO restart in the past 6 hours.";
+  for (const line of lines) {
+    if (text.length + line.length < 2000) text += `\n${line}`; // Discord's limit for one message
+    else { await channel.send(text); text = line; }
+  }
+  await channel.send(text);
 }
 
 function restarted({ id, name }, { down, up = Date.now(), hidden = false } = {}) {
@@ -121,10 +147,17 @@ client.on(Events.PresenceUpdate, (oldP, newP) => {
   restarted(newP.guild, { down });
 });
 
-// The test: you mention the watcher in a server, or DM it. Nobody else is answered.
+// You mention the watcher in a server, or DM it: "dt" lists the recent restarts, anything else is the test. Nobody else is answered.
 client.on(Events.MessageCreate, async (message) => {
   if (message.author.id !== ALERT_USER_ID) return;
   if (message.guildId && !message.mentions.users.has(client.user.id)) return;
+  if (/\bdt\b/i.test(message.content)) {
+    try { await sendRecent(message.channel); } catch (err) {
+      console.error('[owoWatch] Could not list the restarts:', err);
+      await message.channel.send(`I couldn't list the restarts: ${err.message}`).catch(() => {});
+    }
+    return;
+  }
   const err = await sendHello();
   if (!message.guildId) return; // you DMed it, so its DM is the answer
   const blocked = err?.code === 50278 || err?.code === 50007; // your settings refuse DMs from every server it shares with you
