@@ -91,6 +91,10 @@ function sendRestarts() {
 // "@Watcher dt": the restarts of the past 6 hours, newest first. They're read back from the DMs above, so they outlast the
 // watcher's own restarts. A DM gives its servers, and when they were back: its own time, less the wait before sending,
 // unless it says so itself.
+const linkNames = (servers) => servers.split(', ').map((s) => { // a DM from before the names were links has them plain
+  const guild = client.guilds.cache.find((g) => g.name === s);
+  return guild ? serverLink([guild.id, guild]) : s;
+}).join(', ');
 const RESTART_DM = /^🔄 OwO restarted in \d+ server\(s\): (.+)\n(?:Back up since <t:(\d+))?/;
 async function sendRecent(channel) {
   const dm = await client.users.createDM(ALERT_USER_ID);
@@ -99,7 +103,7 @@ async function sendRecent(channel) {
   for (const m of (await dm.messages.fetch({ limit: 100 })).values()) {
     const [, servers, backUp] = (m.author.id === client.user.id && RESTART_DM.exec(m.content)) || [];
     const up = backUp ?? Math.floor((m.createdTimestamp - DEBOUNCE_MS) / 1000);
-    if (servers && up >= since) lines.push(`- ${servers}: <t:${up}:R> (<t:${up}:t>)`);
+    if (servers && up >= since) lines.push(`- ${linkNames(servers)}: <t:${up}:R> (<t:${up}:t>)`);
   }
   let text = lines.length ? 'OwO restarts I saw in the past 6 hours:' : "I haven't seen OwO restart in the past 6 hours.";
   for (const line of lines) {
