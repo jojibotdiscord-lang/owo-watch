@@ -6,7 +6,8 @@
 // It also DMs you once when the watcher itself starts, so you know its DMs reach you. To test that at any time, mention it
 // in one of its servers ("@Watcher test"): it DMs you and says in that channel whether Discord let the DM through.
 // "@Watcher dt" lists the restarts it saw in the past 6 hours, as far back as OwO's own "owo dt" looks.
-// Each restart also goes to one more person (INVITE_USER_ID), with an invite to one of the servers it was in.
+// Each restart also goes to one more person (INVITE_USER_ID), with an invite to one of the servers it was in. They can ask
+// for that list too, and get invites in it.
 //
 // Setup:
 //   1. npm init -y && npm install discord.js
@@ -72,18 +73,24 @@ function serverLink([id, { name }]) {
   return `[${name.replace(/[[\]]/g, '')}](https://discord.com/channels/${id}${channel ? `/${channel.id}` : ''})`;
 }
 
+const isIn = (guild) => guild.members.cache.has(INVITE_USER_ID);
+// A new invite to a server, or undefined when it has no channel for one. Throws when Discord refuses.
+const makeInvite = async (guild) => (await firstChannel(guild)?.createInvite({ maxAge: INVITE_S, unique: true, reason: 'OwO restarted here' }))?.url;
+
 // One DM to INVITE_USER_ID with an invite to one of the servers OwO just restarted in. One they're in already comes first:
 // there the link simply opens it. When it can't be done, the log says why, and you hear it once.
 let toldInviteFailed = false;
 async function sendInvite(servers) {
   const guilds = servers.map(([id]) => client.guilds.cache.get(id)).filter(Boolean);
-  const isIn = (guild) => guild.members.cache.has(INVITE_USER_ID);
   guilds.sort((a, b) => isIn(b) - isIn(a));
   let invite, problem;
   for (const guild of guilds) {
-    const channel = firstChannel(guild);
-    if (!channel) continue;
-    try { invite = { url: (await channel.createInvite({ maxAge: INVITE_S, unique: true, reason: 'OwO restarted here' })).url, name: guild.name }; break; } catch (err) {
+    try {
+      const url = await makeInvite(guild);
+      if (!url) continue;
+      invite = { url, name: guild.name };
+      break;
+    } catch (err) {
       problem = `I can't make an invite in ${guild.name}: ${err.message}`;
       log(problem);
     }
@@ -130,22 +137,39 @@ const linkNames = (servers) => servers.split(', ').map((s) => { // a DM from bef
   const guild = client.guilds.cache.find((g) => g.name === s);
   return guild ? serverLink([guild.id, guild]) : s;
 }).join(', ');
+// For INVITE_USER_ID: an invite in place of the link to each server they aren't in, since that link only opens for members.
+// The < > keep Discord from adding a big card for every invite.
+async function withInvites(lines) {
+  const LINK = /https:\/\/discord\.com\/channels\/(\d+)(?:\/\d+)?/g;
+  const invites = new Map(); // server id -> its invite
+  for (const [, id] of lines.join('\n').matchAll(LINK)) {
+    const guild = client.guilds.cache.get(id);
+    if (!guild || isIn(guild) || invites.has(id)) continue;
+    try { invites.set(id, await makeInvite(guild)); } catch (err) {
+      invites.set(id, undefined);
+      log(`I can't make an invite in ${guild.name}: ${err.message}`);
+    }
+  }
+  return lines.map((line) => line.replace(LINK, (link, id) => (invites.get(id) ? `<${invites.get(id)}>` : link)));
+}
 const RESTART_DM = /^🔄 OwO restarted in \d+ server\(s\): (.+)\n(?:Back up since <t:(\d+))?/;
-async function sendRecent(channel) {
+async function sendRecent(channel, userId) {
   const dm = await client.users.createDM(ALERT_USER_ID);
   const since = Date.now() / 1000 - 6 * 60 * 60;
-  const lines = [];
+  let lines = [];
   for (const m of (await dm.messages.fetch({ limit: 100 })).values()) {
     const [, servers, backUp] = (m.author.id === client.user.id && RESTART_DM.exec(m.content)) || [];
     const up = backUp ?? Math.floor((m.createdTimestamp - DEBOUNCE_MS) / 1000);
     if (servers && up >= since) lines.push(`- ${linkNames(servers)}: <t:${up}:R> (<t:${up}:t>)`);
   }
+  if (userId === INVITE_USER_ID) lines = await withInvites(lines);
   let text = lines.length ? 'OwO restarts I saw in the past 6 hours:' : "I haven't seen OwO restart in the past 6 hours.";
   for (const line of lines) {
     if (text.length + line.length < 2000) text += `\n${line}`; // Discord's limit for one message
     else { await channel.send(text); text = line; }
   }
   await channel.send(text);
+  log(`dt: listed ${lines.length} for ${userId}`);
 }
 
 function restarted({ id, name }, { down, up = Date.now(), hidden = false } = {}) {
@@ -186,17 +210,20 @@ client.on(Events.PresenceUpdate, (oldP, newP) => {
   restarted(newP.guild, { down });
 });
 
-// You mention the watcher in a server, or DM it: "dt" lists the recent restarts, anything else is the test. Nobody else is answered.
+// You mention the watcher in a server, or DM it: "dt" lists the recent restarts, anything else is the test. INVITE_USER_ID can
+// ask for "dt" the same way. Nobody else is answered.
 client.on(Events.MessageCreate, async (message) => {
-  if (message.author.id !== ALERT_USER_ID) return;
+  const userId = message.author.id;
+  if (userId !== ALERT_USER_ID && userId !== INVITE_USER_ID) return;
   if (message.guildId && !message.mentions.users.has(client.user.id)) return;
   if (/\bdt\b/i.test(message.content)) {
-    try { await sendRecent(message.channel); } catch (err) {
+    try { await sendRecent(message.channel, userId); } catch (err) {
       console.error('[owoWatch] Could not list the restarts:', err);
       await message.channel.send(`I couldn't list the restarts: ${err.message}`).catch(() => {});
     }
     return;
   }
+  if (userId !== ALERT_USER_ID) return; // the test is only yours
   const err = await sendHello();
   if (!message.guildId) return; // you DMed it, so its DM is the answer
   const blocked = err?.code === 50278 || err?.code === 50007; // your settings refuse DMs from every server it shares with you
