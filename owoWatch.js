@@ -11,7 +11,7 @@
 //   2. Developer Portal → your watcher app → Bot → turn on "Presence Intent" and "Server Members Intent"
 //   3. Set WATCH_TOKEN to the watcher bot's token, then: node owoWatch.js
 
-const { Client, GatewayIntentBits, Partials, Events } = require('discord.js');
+const { ChannelType, Client, GatewayIntentBits, Partials, Events } = require('discord.js');
 
 const OWO_ID = '408785106942164992';         // OwO's user ID — confirm via right-click → Copy User ID
 const ALERT_USER_ID = '98905635747282944';   // who gets the DM: Kevin's main account (must share a server with this bot)
@@ -60,11 +60,18 @@ async function sendDM(text) {
 const serversWithOwO = () => client.guilds.cache.filter((g) => g.members.cache.has(OWO_ID)).size;
 const sendHello = () => sendDM(`OwO Watch is running. It sees OwO in ${serversWithOwO()} server(s).`);
 
+// The server's name as a link that opens it, at its first text channel.
+function serverLink([id, { name }]) {
+  const guild = client.guilds.cache.get(id);
+  const channel = guild?.channels.cache.filter((c) => c.type === ChannelType.GuildText).sort((a, b) => a.rawPosition - b.rawPosition).first();
+  return `[${name.replace(/[[\]]/g, '')}](https://discord.com/channels/${id}${channel ? `/${channel.id}` : ''})`;
+}
+
 function sendRestarts() {
+  const links = [...restarts].slice(0, 10).map(serverLink).join(', ');
   const batch = [...restarts.values()];
   restarts = new Map();
   timer = null;
-  const names = batch.slice(0, 10).map((r) => r.name).join(', ');
   const more = batch.length > 10 ? ` and ${batch.length - 10} more` : '';
   const at = (ms) => `<t:${Math.floor(ms / 1000)}:T>`;
   // From the first server to drop to the last one back, for the ones that were shown offline.
@@ -73,7 +80,7 @@ function sendRestarts() {
   const up = Math.max(...(slow.length ? slow : batch).map((r) => r.up));
   const when = slow.length ? `Went down ${at(down)}, back up after ~${duration(up - down)}`
     : `Back up since ${at(up)}${batch.every((r) => r.hidden) ? ' (spotted from its schedule)' : ''}`;
-  sendDM(`🔄 OwO restarted in ${batch.length} server(s): ${names}${more}\n${when}`);
+  sendDM(`🔄 OwO restarted in ${batch.length} server(s): ${links}${more}\n${when}`);
 }
 
 function restarted({ id, name }, { down, up = Date.now(), hidden = false } = {}) {
