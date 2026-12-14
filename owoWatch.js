@@ -6,6 +6,7 @@
 // It also DMs you once when the watcher itself starts, so you know its DMs reach you. To test that at any time, mention it
 // in one of its servers ("@Watcher test"): it DMs you and says in that channel whether Discord let the DM through.
 // "@Watcher dt" lists the restarts it saw in the past 6 hours, as far back as OwO's own "owo dt" looks.
+// Each restart also goes to one more person (INVITE_USER_ID), with an invite to one of the servers it was in.
 //
 // Setup:
 //   1. npm init -y && npm install discord.js
@@ -16,6 +17,8 @@ const { ChannelType, Client, GatewayIntentBits, Partials, Events } = require('di
 
 const OWO_ID = '408785106942164992';         // OwO's user ID — confirm via right-click → Copy User ID
 const ALERT_USER_ID = '98905635747282944';   // who gets the DM: Kevin's main account (must share a server with this bot)
+const INVITE_USER_ID = '229299825072537601';  // who also gets each restart, with an invite (must share a server with this bot too)
+const INVITE_S = 6 * 60 * 60;                // how long that invite works: the 6 hours "owo dt" looks back
 const DEBOUNCE_MS = 15_000;                  // a restart that hits many servers = one DM
 const BEAT_MS = 5 * 60_000;                  // OwO sets its status text when it starts, then every 5 minutes
 const SLACK_MS = 10_000;                     // how far off that schedule it may be without a restart (the most seen is 1.5 s)
@@ -61,11 +64,42 @@ async function sendDM(text) {
 const serversWithOwO = () => client.guilds.cache.filter((g) => g.members.cache.has(OWO_ID)).size;
 const sendHello = () => sendDM(`OwO Watch is running. It sees OwO in ${serversWithOwO()} server(s).`);
 
+const firstChannel = (guild) => guild?.channels.cache.filter((c) => c.type === ChannelType.GuildText).sort((a, b) => a.rawPosition - b.rawPosition).first();
+
 // The server's name as a link that opens it, at its first text channel.
 function serverLink([id, { name }]) {
-  const guild = client.guilds.cache.get(id);
-  const channel = guild?.channels.cache.filter((c) => c.type === ChannelType.GuildText).sort((a, b) => a.rawPosition - b.rawPosition).first();
+  const channel = firstChannel(client.guilds.cache.get(id));
   return `[${name.replace(/[[\]]/g, '')}](https://discord.com/channels/${id}${channel ? `/${channel.id}` : ''})`;
+}
+
+// One DM to INVITE_USER_ID with an invite to one of the servers OwO just restarted in. One they're in already comes first:
+// there the link simply opens it. When it can't be done, the log says why, and you hear it once.
+let toldInviteFailed = false;
+async function sendInvite(servers) {
+  const guilds = servers.map(([id]) => client.guilds.cache.get(id)).filter(Boolean);
+  const isIn = (guild) => guild.members.cache.has(INVITE_USER_ID);
+  guilds.sort((a, b) => isIn(b) - isIn(a));
+  let invite, problem;
+  for (const guild of guilds) {
+    const channel = firstChannel(guild);
+    if (!channel) continue;
+    try { invite = { url: (await channel.createInvite({ maxAge: INVITE_S, unique: true, reason: 'OwO restarted here' })).url, name: guild.name }; break; } catch (err) {
+      problem = `I can't make an invite in ${guild.name}: ${err.message}`;
+      log(problem);
+    }
+  }
+  if (invite) {
+    try {
+      await (await client.users.fetch(INVITE_USER_ID)).send(`🔄 \`owo dt\` was triggered in **${invite.name}**: ${invite.url}`);
+      log(`invite to ${invite.name} sent to ${INVITE_USER_ID}`);
+      toldInviteFailed = false;
+      return;
+    } catch (err) {
+      problem = `Discord won't let me DM <@${INVITE_USER_ID}> (${err.message}). They have to be in one of these servers and allow direct messages there.`;
+      log(problem);
+    }
+  }
+  if (problem && !toldInviteFailed) { toldInviteFailed = true; await sendDM(`The invite didn't go out. ${problem}`); }
 }
 
 function sendRestarts() {
@@ -75,6 +109,7 @@ function sendRestarts() {
     links.push(serverLink(r));
   }
   const batch = [...restarts.values()];
+  sendInvite([...restarts]);
   restarts = new Map();
   timer = null;
   const more = batch.length > links.length ? ` and ${batch.length - links.length} more` : '';
@@ -214,6 +249,9 @@ client.once(Events.ClientReady, (c) => {
   log(`${c.user.tag} watching OwO in ${serversWithOwO()} shared server(s)`);
   if (!c.guilds.cache.some((g) => g.members.cache.has(ALERT_USER_ID))) {
     console.warn(`[owoWatch] WARNING: ${ALERT_USER_ID} is in none of these servers, so Discord will refuse the DMs`);
+  }
+  if (!c.guilds.cache.some((g) => g.members.cache.has(INVITE_USER_ID))) {
+    console.warn(`[owoWatch] WARNING: ${INVITE_USER_ID} is in none of these servers, so Discord will refuse the invites`);
   }
   sendHello();
   logTimes();
